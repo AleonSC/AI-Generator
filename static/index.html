@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Generator</title>
+<style>
+  :root { color-scheme: dark; --bg:#14161a; --panel:#1d2026; --line:#333842; --text:#e8eaee; --dim:#9ba2af; --accent:#e9a23b; --bad:#ff8b7e; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, sans-serif; display:grid; grid-template-columns:340px 1fr; min-height:100vh; }
+  form { background:var(--panel); border-right:1px solid var(--line); padding:20px; position:sticky; top:0; height:100vh; overflow-y:auto; display:flex; flex-direction:column; gap:14px; }
+  h1 { font-size:18px; margin:0; }
+  label { display:grid; gap:5px; font-size:13px; color:var(--dim); }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  input, select, textarea, button { font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px 10px; width:100%; min-width:0; }
+  textarea { resize:vertical; }
+  button { cursor:pointer; }
+  button:hover { border-color:var(--dim); }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  .primary { background:var(--accent); border-color:var(--accent); color:#1b1306; font-weight:600; padding:11px; }
+  .primary:disabled { opacity:.5; cursor:default; }
+  progress { width:100%; height:8px; accent-color:var(--accent); }
+  #status { font-size:13px; color:var(--dim); min-height:1.4em; overflow-wrap:anywhere; }
+  #status.error { color:var(--bad); }
+  main { padding:20px; min-width:0; }
+  #gallery { display:grid; grid-template-columns:repeat(auto-fill, minmax(210px, 1fr)); gap:12px; }
+  #gallery button { padding:0; overflow:hidden; aspect-ratio:1; }
+  #gallery img { width:100%; height:100%; object-fit:cover; display:block; }
+  #empty { color:var(--dim); }
+  #more { width:auto; margin:20px auto 0; display:block; }
+  [hidden] { display:none !important; }
+  dialog { border:1px solid var(--line); border-radius:10px; background:var(--panel); color:var(--text); padding:16px; max-width:min(1200px, 95vw); }
+  dialog::backdrop { background:#000b; }
+  dialog img { display:block; max-width:100%; max-height:68vh; margin:0 auto 12px; }
+  #details { font-size:13px; color:var(--dim); white-space:pre-wrap; overflow-wrap:anywhere; max-height:14vh; overflow-y:auto; margin:0 0 12px; }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; }
+  .actions button { width:auto; }
+  @media (max-width:760px) { body { grid-template-columns:1fr; } form { position:static; height:auto; border-right:0; border-bottom:1px solid var(--line); } }
+</style>
+</head>
+<body>
+<form id="form">
+  <h1>AI Generator</h1>
+  <label>Prompt <textarea name="prompt" rows="5" required maxlength="4000" placeholder="A lighthouse on a cliff at sunset, oil painting"></textarea></label>
+  <label>Avoid <textarea name="negative" rows="2" maxlength="4000" placeholder="blurry, low quality"></textarea></label>
+  <label>Model <select name="model"></select></label>
+  <div class="row">
+    <label>Size <select name="size"></select></label>
+    <label>Images <input name="count" type="number" min="1" max="20" value="1" required></label>
+  </div>
+  <div class="row">
+    <label title="More steps = more detail, slower">Steps <input name="steps" type="number" min="1" max="100" value="30" required></label>
+    <label title="How strictly to follow the prompt">Guidance <input name="guidance" type="number" min="1" max="20" step="0.5" value="6" required></label>
+  </div>
+  <div class="row">
+    <label>Sampler <select name="sampler"></select></label>
+    <label title="Same seed + same settings = same image">Seed <input name="seed" type="number" min="0" max="4294967295" placeholder="Random"></label>
+  </div>
+  <button class="primary" id="go">Generate</button>
+  <button type="button" id="cancel" hidden>Cancel</button>
+  <progress id="bar" max="1" value="0" hidden></progress>
+  <div id="status" role="status"></div>
+</form>
+<main>
+  <p id="empty" hidden>Your images will show up here.</p>
+  <div id="gallery"></div>
+  <button id="more" hidden>Load more</button>
+</main>
+<dialog id="viewer">
+  <img id="full" alt="">
+  <p id="details"></p>
+  <div class="actions">
+    <button id="reuse">Reuse settings</button>
+    <button id="open">Open full size</button>
+    <button id="delete">Delete</button>
+    <button id="close">Close</button>
+  </div>
+</dialog>
+<script>
+const $ = id => document.getElementById(id);
+const form = $('form'), fields = form.elements;
+const NUMBERS = ['steps', 'guidance', 'count'];
+let shown = [], total = 0, current = null;
+
+async function api(path, options) {
+  const r = await fetch(path, options);
+  if (r.status === 204) return null;
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const d = body.detail;
+    throw new Error(Array.isArray(d) ? d.map(e => `${e.loc.at(-1)}: ${e.msg}`).join('; ') : d || `Error ${r.status}`);
+  }
+  return body;
+}
+
+function say(text, isError = false) {
+  $('status').textContent = text;
+  $('status').className = isError ? 'error' : '';
+}
+
+function fill(values) {
+  for (const [k, v] of Object.entries(values)) {
+    const el = fields[k];
+    if (!el || v === null) continue;
+    if (el.tagName === 'SELECT' && ![...el.options].some(o => o.value === v)) continue;
+    el.value = v;
+  }
+}
+
+function tile(img) {
+  const b = document.createElement('button'), i = document.createElement('img');
+  i.src = '/images/' + img.name;
+  i.alt = img.settings.prompt || 'Generated image';
+  i.loading = 'lazy';
+  b.append(i);
+  b.onclick = () => view(img);
+  return b;
+}
+
+async function loadImages(more = false) {
+  const limit = more ? 60 : Math.max(60, shown.length);
+  const page = await api(`/api/images?offset=${more ? shown.length : 0}&limit=${limit}`);
+  shown = more ? shown.concat(page.images) : page.images;
+  total = page.total;
+  $('gallery').replaceChildren(...shown.map(tile));
+  $('empty').hidden = total > 0;
+  $('more').hidden = shown.length >= total;
+}
+
+function view(img) {
+  current = img;
+  const s = img.settings;
+  $('full').src = '/images/' + img.name;
+  $('full').alt = s.prompt || 'Generated image';
+  $('details').textContent = s.prompt
+    ? `${s.prompt}\n${s.negative ? 'Avoid: ' + s.negative + '\n' : ''}${s.model} · ${s.size} · ${s.steps} steps · guidance ${s.guidance} · ${s.sampler} · seed ${s.seed}`
+    : 'No settings saved in this image.';
+  $('reuse').hidden = !s.prompt;
+  $('viewer').showModal();
+}
+
+async function poll() {
+  let done = 0;
+  for (;;) {
+    let s;
+    try { s = await api('/api/status'); }
+    catch { say('Lost connection. Is the app still running?', true); break; }
+    if (s.done !== done) { done = s.done; await loadImages().catch(() => {}); }
+    $('bar').value = s.progress;
+    say(s.error || [s.message, s.warning].filter(Boolean).join(' · '), !!s.error);
+    if (!s.running) break;
+    busy(true);
+    await new Promise(r => setTimeout(r, 600));
+  }
+  busy(false);
+}
+
+function busy(on) {
+  $('go').disabled = on;
+  $('cancel').hidden = $('bar').hidden = !on;
+}
+
+form.onsubmit = async e => {
+  e.preventDefault();
+  const body = Object.fromEntries(new FormData(form));
+  localStorage.setItem('settings', JSON.stringify(body));
+  for (const n of NUMBERS) body[n] = Number(body[n]);
+  body.seed = body.seed === '' ? null : Number(body.seed);
+  busy(true);
+  $('bar').value = 0;
+  try {
+    await api('/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  } catch (err) {
+    busy(false);
+    return say(err.message, true);
+  }
+  poll();
+};
+$('cancel').onclick = () => api('/api/cancel', { method: 'POST' }).catch(err => say(err.message, true));
+$('more').onclick = () => loadImages(true).catch(err => say(err.message, true));
+$('close').onclick = () => $('viewer').close();
+$('open').onclick = () => window.open('/images/' + current.name);
+$('reuse').onclick = () => { fill(current.settings); $('viewer').close(); };
+$('delete').onclick = async () => {
+  if (!confirm('Delete this image permanently?')) return;
+  try { await api('/api/images/' + current.name, { method: 'DELETE' }); $('viewer').close(); await loadImages(); }
+  catch (err) { say(err.message, true); }
+};
+
+(async () => {
+  try {
+    const o = await api('/api/options');
+    for (const [key, list] of [['model', o.models], ['size', o.sizes], ['sampler', o.samplers]])
+      fields[key].append(...list.map(v => new Option(v.replace('x', key === 'size' ? ' × ' : 'x'), v)));
+    try { fill(JSON.parse(localStorage.getItem('settings') || '{}')); } catch {}
+    await loadImages();
+    if ((await api('/api/status')).running) poll();
+  } catch (err) { say(err.message, true); }
+})();
+</script>
+</body>
+</html>
